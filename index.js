@@ -187,6 +187,16 @@ function wipeSession() {
   }
 }
 
+/**
+ * מחיקת הסשן ויצירת מופע חדש. המחיקה נכנסת לאותו תור של היצירה — בלעדיה שתי
+ * בקשות ניתוק צמודות היו מוחקות את auth_data בזמן ש-buildClient של הקודמת
+ * כותב אליו, וזה מסלול ודאי ל-Bad MAC ולסשן זומבי.
+ */
+function wipeAndRecreate() {
+  queue = queue.then(wipeSession); // wipeSession בולעת שגיאות — התור לא נשבר
+  return createClient();
+}
+
 function bindEvents(sock, saveCreds, myEpoch) {
   /** אירוע ממופע שכבר הוחלף — מתעלמים ממנו. */
   const stale = () => myEpoch !== epoch;
@@ -247,8 +257,7 @@ function bindEvents(sock, saveCreds, myEpoch) {
         log.warn(`ניתוק סופי (קוד ${code}) — מנקה את הסשן`);
         currentQr = null;
         io.emit("whatsapp-disconnected", { code });
-        wipeSession();
-        createClient(); // יפיק QR חדש מיד
+        wipeAndRecreate(); // יפיק QR חדש מיד
         return;
       }
 
@@ -383,6 +392,28 @@ function bindEvents(sock, saveCreds, myEpoch) {
 //  Socket.IO — הערוץ שדרכו ה-QR מגיע לדשבורד
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ‏Socket.IO היה פתוח לחלוטין: כל מי שהגיע ל-/sweet-whatsapp/socket.io ושלח
+// "init-whatsapp" קיבל את קוד ה-QR, כלומר יכול היה לחבר את חשבון הווצאפ של
+// החנות למכשיר שלו. ההאזנה על 127.0.0.1 **אינה** מגנה כאן — הפרוקסי חושף את
+// הנתיב לאינטרנט, ו-CORS חוסם רק דפדפנים. השער זהה לזה של ה-HTTP.
+io.use((socket, next) => {
+  const forwarded = socket.handshake.headers["x-forwarded-for"];
+  const ip =
+    forwarded?.split(",").pop()?.trim() || socket.handshake.address || "unknown";
+
+  if (tooManyFailures(ip)) return next(new Error("יותר מדי ניסיונות"));
+
+  const { role, reason } = checkAdminToken(socket.handshake.auth?.token);
+  if (role) {
+    clearFailures(ip);
+    return next();
+  }
+
+  log.warn(`חיבור סוקט נדחה — ${reason}`);
+  recordFailure(ip);
+  return next(new Error("אין הרשאה"));
+});
+
 io.on("connection", (socket) => {
   log.info(`דשבורד התחבר: ${socket.id}`);
 
@@ -428,6 +459,12 @@ const recordFailure = (ip) => {
   entry.count += 1;
 };
 
+// אימות מוצלח מאפס את המונה. בלי זה כשל תצורה בדשבורד (למשל תפקיד שלא היה
+// ברשימה) הצטבר על כל טעינת מסך, וגם אחרי התיקון האדמין היה נעול ב-429 עד
+// תום החלון. מי שהצליח להזדהות ממילא כבר עבר את השער, ולכן איפוס אינו מחליש
+// את ההגנה מפני ניחוש מפתחות — הוא רק מונע נעילה עצמית של משתמש לגיטימי.
+const clearFailures = (ip) => failures.delete(ip);
+
 // ניקוי תקופתי — בלי זה המפה גדלה ללא גבול תחת סריקה מבוזרת.
 setInterval(() => {
   const now = Date.now();
@@ -441,6 +478,30 @@ const safeEqual = (a, b) => {
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+};
+
+// תפקידי הצוות שרשאים לראות את הסטטוס ולנתק את הבוט.
+// חייב לכלול את "Super Admin" — זהו תפקיד ברירת המחדל של המשתמש שנוצר
+// ב-sweet-backend/script/create-admin.js וב-script/init-db.js, ובלעדיו דווקא
+// בעל ההרשאות הגבוה ביותר קיבל 403 שקט על /status ו-/logout.
+// אותה רשימה בדיוק כמו CUSTOMER_MANAGER_ROLES בבקאנד.
+const ADMIN_ROLES = ["Admin", "Super Admin", "CEO"];
+
+/**
+ * אימות טוקן אדמין של הדשבורד. מחזיר { role } בהצלחה, או { reason } לדחייה.
+ * משותף ל-HTTP ול-Socket.IO — שני הערוצים חושפים את אותו מידע ולכן חייבים
+ * אותה רשימת תפקידים בדיוק.
+ */
+const checkAdminToken = (token) => {
+  if (!process.env.JWT_SECRET) return { reason: "JWT_SECRET חסר בשרת" };
+  if (!token) return { reason: "בלי טוקן" };
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (ADMIN_ROLES.includes(decoded.role)) return { role: decoded.role };
+    return { reason: `תפקיד לא מורשה: ${decoded.role}` };
+  } catch (err) {
+    return { reason: `טוקן לא תקין: ${err.message}` };
+  }
 };
 
 /**
@@ -457,19 +518,18 @@ const requireAdmin = (req, res, next) => {
 
   const apiKey = req.headers["x-api-key"];
   if (apiKey && safeEqual(apiKey, process.env.SWEET_WHATSAPP_API_KEY || "")) {
+    clearFailures(ip);
     return next();
   }
 
-  const token = req.headers.authorization?.split(" ")[1];
-  if (token && process.env.JWT_SECRET) {
-    try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      if (decoded.role === "Admin" || decoded.role === "CEO") return next();
-    } catch (err) {
-      log.warn(`טוקן לא תקין: ${err.message}`);
-    }
+  const { role, reason } = checkAdminToken(req.headers.authorization?.split(" ")[1]);
+  if (role) {
+    clearFailures(ip);
+    return next();
   }
 
+  // סיבת הדחייה נרשמת: בלי זה 403 מהדשבורד נראה בלוג בדיוק כמו בקשה שלא הגיעה.
+  log.warn(`${req.method} ${req.path} נדחה — ${reason}`);
   recordFailure(ip);
   return res.status(403).json({ success: false, message: "אין הרשאה" });
 };
@@ -483,6 +543,9 @@ app.get("/status", requireAdmin, (req, res) => {
   });
 });
 
+// תקרה להודעת הניתוק לווצאפ. הניקוי המקומי חייב לקרות גם אם הצד השני שותק.
+const LOGOUT_TIMEOUT_MS = 10000;
+
 app.post("/logout", requireAdmin, async (req, res) => {
   try {
     const sock = client;
@@ -491,8 +554,21 @@ app.post("/logout", requireAdmin, async (req, res) => {
     isConnected = false;
 
     if (sock) {
-      // ‏logout מודיע לווצאפ; כישלון שלו לא צריך למנוע את הניקוי המקומי.
-      await sock.logout().catch((err) => log.warn(`logout: ${err.message}`));
+      // ‏logout מודיע לווצאפ; כישלון שלו — או תקיעה שלו — לא צריכים למנוע את
+      // הניקוי המקומי. ‏defaultQueryTimeoutMs=undefined מבטל טיימאאוטים בכל
+      // Baileys, ולכן בלי התקרה הזו סוקט תקוע היה משאיר את בקשת ה-HTTP פתוחה
+      // בלי סוף — ומהמסך זה נראה בדיוק כמו "לחצתי אישור ולא קרה כלום".
+      let timer;
+      await Promise.race([
+        sock.logout().catch((err) => log.warn(`logout: ${err.message}`)),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            log.warn(`ווצאפ לא ענתה תוך ${LOGOUT_TIMEOUT_MS}ms — ממשיכים לניקוי`);
+            resolve();
+          }, LOGOUT_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
       teardown(sock);
     }
 
@@ -500,11 +576,10 @@ app.post("/logout", requireAdmin, async (req, res) => {
     // לא ייכנס לענף ה"התחבר מחדש" ויתחרה ביצירה שלמטה.
     epoch += 1;
 
-    wipeSession();
     io.emit("whatsapp-disconnected", { reason: "logout" });
 
     // נכנס לתור — גם אם יצירה אחרת בעיצומה, זו תרוץ אחריה ולא במקביל.
-    createClient();
+    wipeAndRecreate();
 
     res.json({ success: true, message: "ההתנתקות בוצעה בהצלחה" });
   } catch (err) {
@@ -585,10 +660,9 @@ server.on("error", (err) => {
 });
 
 // ברירת המחדל היא לולאה מקומית בלבד, והשירות נחשף דרך הפרוקסי (Apache/nginx).
-// חשוב: ל-Socket.IO אין אימות — כל מי שמתחבר ושולח "init-whatsapp" מקבל את
-// קוד ה-QR. ה-CORS מגן רק על דפדפנים; לקוח socket.io ישיר מתעלם ממנו.
-// האזנה על 0.0.0.0 הייתה מאפשרת לכל אחד באינטרנט לשאוב את ה-QR ולחבר את
-// השרת לחשבון ווצאפ אחר. לשינוי מכוון בלבד: SERVER_BIND_HOST=0.0.0.0
+// ‏Socket.IO מאומת ב-io.use שלמעלה — בלי טוקן אדמין אי אפשר לשאוב את ה-QR
+// ולחבר את השרת לחשבון ווצאפ אחר. הבינדינג המקומי הוא שכבה שנייה בלבד: הוא
+// **אינו** מגן על נתיב שהפרוקסי חושף. לשינוי מכוון בלבד: SERVER_BIND_HOST=0.0.0.0
 const BIND_HOST = process.env.SERVER_BIND_HOST || "127.0.0.1";
 
 server.listen(PORT, BIND_HOST, () => {
