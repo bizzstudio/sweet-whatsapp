@@ -28,7 +28,7 @@ const { Server } = require("socket.io");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   DisconnectReason,
   proto,
 } = require("@whiskeysockets/baileys");
@@ -46,6 +46,8 @@ const CIPHERTEXT_STUB = proto.WebMessageInfo.StubType.CIPHERTEXT;
 
 const PORT = Number(process.env.PORT) || 3009;
 const RUNNING = process.env.RUNNING;
+// הודעות שהצטברו בזמן ניתוק נקלטות עד גיל כזה — מכסה סוף שבוע וחג
+const OFFLINE_MAX_AGE_MS = 96 * 60 * 60 * 1000;
 const AUTH_FOLDER = path.join(__dirname, "auth_data");
 
 const ORIGINS = (process.env.CORS_ALLOWED_ORIGINS || "")
@@ -128,14 +130,38 @@ function teardown(sock) {
   }
 }
 
+// גרסה שנבדקה ועבדה (01/12/2026). משמשת רק אם המשיכה נכשלה עוד לפני שהצליחה פעם אחת.
+let lastGoodVersion = [2, 3000, 1056658690];
+
+/**
+ * גרסת WhatsApp Web הנוכחית, ישירות מ-web.whatsapp.com.
+ *
+ * ‏fetchLatestBaileysVersion **אינה** מספיקה: היא מחזירה את הגרסה שרשומה
+ * במאגר של Baileys, שאינה מתעדכנת לעתים קרובות. ב-01/12/2026 וואטסאפ הפסיקה
+ * לקבל אותה, וכל חיבור נסגר בקוד 405. הפונקציה אינה זורקת — כישלון מסומן
+ * ב-isLatest=false, ואז הגרסה שהוחזרה היא הישנה שבספרייה ואסור להשתמש בה.
+ */
+async function resolveWaVersion() {
+  const { version, isLatest, error } = await fetchLatestWaWebVersion({
+    signal: AbortSignal.timeout(10000),
+  });
+  if (isLatest) {
+    lastGoodVersion = version;
+  } else {
+    log.warn(
+      `משיכת גרסת WhatsApp Web נכשלה (${error?.message || "לא ידוע"}) — ` +
+        `משתמשים ב-${lastGoodVersion.join(".")}`
+    );
+  }
+  return lastGoodVersion;
+}
+
 async function buildClient() {
   const myEpoch = ++epoch;
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
 
-  // מושך את גרסת הפרוטוקול הנוכחית של WhatsApp Web. בלי זה החיבור נשבר
-  // בכל פעם ש-WhatsApp מעדכנת פרוטוקול, בלי קשר לגרסת הספרייה.
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await resolveWaVersion();
 
   // ‏printQRInTerminal הוסרה בגרסה 7 (מדפיסה אזהרת deprecation). ה-QR מטופל
   // כאן ידנית באירוע connection.update — גם לדשבורד וגם לקונסול.
@@ -299,9 +325,11 @@ function bindEvents(sock, saveCreds, myEpoch) {
     // הוא בדיוק מה שצריך כדי לאבחן, ולכן הוא לא נשאר שקט.
     log.info(`חבילת הודעות: ${messages.length}, type=${type}`);
 
-    // רק "notify" הוא הודעה חדשה שמגיעה עכשיו. "append" ו-"prepend" הם
-    // סנכרון היסטוריה — הצ'אט הישן — ואותו במכוון לא קולטים.
-    if (type !== "notify") {
+    // ‏"notify" — הודעה שהגיעה עכשיו. "append" — הודעה שחיכתה בשרתי וואטסאפ
+    // בזמן שהיינו מנותקים (Baileys מסמנת כך כל הודעה עם offline), ולכן היא
+    // הזמנה לכל דבר. היא נמסרת פעם אחת בלבד: דילוג עליה = הזמנה שאבדה.
+    // כפילות נחסמת בבקאנד לפי externalId; הגיל נבדק לכל הודעה בנפרד למטה.
+    if (type !== "notify" && type !== "append") {
       log.info(`  ⤷ מדולג: type=${type} (סנכרון היסטוריה, לא הודעה חדשה)`);
       return;
     }
@@ -340,6 +368,17 @@ function bindEvents(sock, saveCreds, myEpoch) {
         if (message?.key?.fromMe) {
           log.info(`  ⤷ ${ctx}: מדולג — נשלחה מהמספר המחובר עצמו`);
           continue;
+        }
+
+        if (type === "append") {
+          // בלי חותמת זמן תקינה אין סיבה לזרוק — עדיף הודעה עודפת על הזמנה שאבדה
+          const sentAt = Number(message.messageTimestamp) * 1000;
+          const ageMs = sentAt > 0 ? Date.now() - sentAt : 0;
+          if (ageMs > OFFLINE_MAX_AGE_MS) {
+            log.info(`  ⤷ ${ctx}: מדולג — הודעה ישנה (לפני ${Math.round(ageMs / 3600000)} שעות)`);
+            continue;
+          }
+          log.info(`  ⤷ ${ctx}: הודעה שהצטברה בזמן ניתוק`);
         }
 
         // ── הודעה פרטית שלא פוענחה — זה כבר רציני ──

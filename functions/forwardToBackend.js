@@ -19,6 +19,9 @@ const axios = require("axios");
 const MAX_ATTEMPTS = Number(process.env.FORWARD_MAX_ATTEMPTS) || 4;
 const BASE_DELAY_MS = Number(process.env.FORWARD_RETRY_DELAY_MS) || 2000;
 
+// מעט מעל חלון הגבלת הקצב של הבקאנד (דקה, incomingOrderRoutes)
+const RATE_LIMIT_DELAY_MS = 61 * 1000;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -86,8 +89,10 @@ async function forwardToBackend(payload, logger) {
         return false;
       }
 
-      // השהיה מצטברת: 2s, 4s, 8s
-      const delay = BASE_DELAY_MS * 2 ** (attempt - 1);
+      // השהיה מצטברת: 2s, 4s, 8s. מגבלת קצב (429) נפתחת רק בתום חלון של דקה —
+      // פרץ שהצטבר בזמן ניתוק היה ממצה את כל הניסיונות לפניה ואובד.
+      const delay =
+        status === 429 ? RATE_LIMIT_DELAY_MS : BASE_DELAY_MS * 2 ** (attempt - 1);
       logger.warn(`העברת ${label} נכשלה (${detail}) — ניסיון ${attempt + 1} בעוד ${delay}ms`);
       await sleep(delay);
     }
