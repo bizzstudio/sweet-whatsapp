@@ -1,5 +1,5 @@
 {
   "ignore": [
-    "auth_data/**"
+    "auth_data*/**"
   ]
 }

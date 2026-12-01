@@ -49,6 +49,7 @@ const RUNNING = process.env.RUNNING;
 // הודעות שהצטברו בזמן ניתוק נקלטות עד גיל כזה — מכסה סוף שבוע וחג
 const OFFLINE_MAX_AGE_MS = 96 * 60 * 60 * 1000;
 const AUTH_FOLDER = path.join(__dirname, "auth_data");
+const DEAD_AUTH_FOLDER = path.join(__dirname, "auth_data.bad");
 
 const ORIGINS = (process.env.CORS_ALLOWED_ORIGINS || "")
   .split(",")
@@ -89,6 +90,13 @@ let client = null;
 let currentQr = null;
 let isConnected = false;
 let reconnectDelay = 1000;
+
+// ניתוקי 500 ברצף (קובע את ההשהיה), ומתי התחיל רצף שאין בו שום חיבור מוצלח.
+// הסשן נחשב פגום רק אחרי זמן כזה: 500 מגיע גם כשהשרתים של וואטסאפ נופלים.
+let badSessionStreak = 0;
+let badSessionSince = null;
+const BAD_SESSION_GRACE_MS = 30 * 60 * 1000;
+let stableTimer = null;
 
 // מזהה דור לכל מופע Baileys.
 //
@@ -195,16 +203,33 @@ function createClient() {
   return queue;
 }
 
+/**
+ * חיבור מחדש מושהה. אם נוצר בינתיים מופע אחר, או שהמשתמש התנתק, הוא מתבטל —
+ * אחרת היו נפתחים שני סוקטים על אותו auth_data.
+ */
+function reconnectIn(delay) {
+  const scheduledEpoch = epoch;
+  setTimeout(() => {
+    if (scheduledEpoch === epoch) createClient();
+  }, delay);
+}
+
 function scheduleReconnect() {
   const delay = reconnectDelay;
   reconnectDelay = Math.min(reconnectDelay * 2, 60000);
   log.info(`ניסיון התחברות מחדש בעוד ${delay}ms`);
-  setTimeout(createClient, delay);
+  reconnectIn(delay);
 }
 
-function wipeSession() {
+function wipeSession(keepCopy) {
   try {
     if (fs.existsSync(AUTH_FOLDER)) {
+      if (keepCopy) {
+        fs.rmSync(DEAD_AUTH_FOLDER, { recursive: true, force: true });
+        fs.renameSync(AUTH_FOLDER, DEAD_AUTH_FOLDER);
+        log.warn(`תיקיית הסשן הועברה ל-${DEAD_AUTH_FOLDER} — נדרשת סריקה מחדש`);
+        return;
+      }
       fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
       log.warn("תיקיית הסשן נמחקה — נדרשת סריקה מחדש");
     }
@@ -218,8 +243,10 @@ function wipeSession() {
  * בקשות ניתוק צמודות היו מוחקות את auth_data בזמן ש-buildClient של הקודמת
  * כותב אליו, וזה מסלול ודאי ל-Bad MAC ולסשן זומבי.
  */
-function wipeAndRecreate() {
-  queue = queue.then(wipeSession); // wipeSession בולעת שגיאות — התור לא נשבר
+function wipeAndRecreate({ keepCopy = false } = {}) {
+  badSessionStreak = 0;
+  badSessionSince = null;
+  queue = queue.then(() => wipeSession(keepCopy)); // wipeSession בולעת שגיאות — התור לא נשבר
   return createClient();
 }
 
@@ -247,12 +274,17 @@ function bindEvents(sock, saveCreds, myEpoch) {
       currentQr = null;
       isConnected = true;
       reconnectDelay = 1000;
+      badSessionSince = null;
+      // הרצף מתאפס רק אחרי דקה יציבה, אחרת לולאת "נפתח ונסגר" מתחדשת בלי השהיה
+      clearTimeout(stableTimer);
+      stableTimer = setTimeout(() => (badSessionStreak = 0), 60 * 1000);
       io.emit("whatsapp-connected", { message: "WhatsApp is ready" });
       log.info(`ווצאפ מחובר: ${sock.user?.id || ""}`);
     }
 
     if (connection === "close") {
       isConnected = false;
+      clearTimeout(stableTimer);
       const code = lastDisconnect?.error?.output?.statusCode;
 
       // 515 הוא המצב הרגיל מיד אחרי סריקה מוצלחת — Baileys סוגרת ופותחת מחדש.
@@ -266,15 +298,21 @@ function bindEvents(sock, saveCreds, myEpoch) {
 
       // סשן שאי אפשר להציל — התיקייה נמחקת ונוצר QR חדש.
       //
-      // ‏badSession (500) הוא הקריטי כאן: הוא נראה כמו שגיאה זמנית אבל אינו כזה.
-      // התחברות חוזרת עם סשן פגום נכשלת שוב ושוב לנצח — זו בדיוק תופעת ה"Bad MAC"
-      // וסשן הזומבי. חייבים למחוק ולסרוק מחדש.
+      // ‏badSession (500) אינו כאן לבדו: Baileys נותנת 500 לכל שגיאת stream שאינה
+      // מוכרת לה. ב-01/12/2026 שגיאה כזו, סביב אישור של סטטוס, מחקה סשן תקין.
+      // הוא נחשב פגום רק אחרי חצי שעה של כישלונות בלי שום חיבור מוצלח ביניהם.
+      const isBadSession = code === DisconnectReason.badSession;
+      if (isBadSession) {
+        badSessionStreak += 1;
+        badSessionSince ??= Date.now();
+      }
+      const sessionIsDead =
+        isBadSession && Date.now() - badSessionSince >= BAD_SESSION_GRACE_MS;
       const unrecoverable = [
         DisconnectReason.loggedOut, // 401 — נותק מהטלפון
         DisconnectReason.forbidden, // 403 — החשבון נחסם
-        DisconnectReason.badSession, // 500 — הסשן פגום
         DisconnectReason.multideviceMismatch, // 411 — נדרשת סריקה מחדש
-      ].includes(code);
+      ].includes(code) || sessionIsDead;
 
       teardown(sock);
       client = null;
@@ -283,7 +321,8 @@ function bindEvents(sock, saveCreds, myEpoch) {
         log.warn(`ניתוק סופי (קוד ${code}) — מנקה את הסשן`);
         currentQr = null;
         io.emit("whatsapp-disconnected", { code });
-        wipeAndRecreate(); // יפיק QR חדש מיד
+        // סשן שמת בגלל 500 נשמר בצד — אם ההכרעה שגויה אפשר לשחזר בלי סריקה
+        wipeAndRecreate({ keepCopy: sessionIsDead }); // יפיק QR חדש מיד
         return;
       }
 
@@ -306,9 +345,11 @@ function bindEvents(sock, saveCreds, myEpoch) {
       // ‏Baileys **אינה** מתחברת מחדש מעצמה. סוקט שנסגר הוא סוקט מת, ולכן כל
       // סגירה שאינה סופית מחייבת יצירת מופע חדש — אחרת השרת שותק עד ריסטארט.
       log.warn(`החיבור נסגר (קוד ${code ?? "לא ידוע"}) — מתחבר מחדש`);
-      if (transient) {
+      if (isBadSession) {
+        reconnectIn(Math.min(1000 * 2 ** (badSessionStreak - 1), 60000));
+      } else if (transient) {
         reconnectDelay = 1000;
-        setTimeout(createClient, 1000);
+        reconnectIn(1000);
       } else {
         scheduleReconnect();
       }
